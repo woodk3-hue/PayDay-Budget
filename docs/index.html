@@ -3032,13 +3032,39 @@ function acctInfoHtml(id) {
   const a = acctById(id); if (!a) return "";
   const p = acctProjection(a), signed = (n) => (n >= 0 ? "+" : "−") + money(Math.abs(n));
   const items = p.bills.length ? p.bills.map((b) => '<div class="irow"><span>' + esc(b.name) + " · " + fmtDate(b.date) + "</span><b>−" + money(b.amount) + "</b></div>").join("") : '<div class="inote">Nothing due before payday.</div>';
-  return recentMovesHtml(id) + infoSect("Before next payday", infoRow("Current balance", money(p.bal)) +
+  return acctTxHtml(id) + recentMovesHtml(id) + infoSect("Before next payday", infoRow("Current balance", money(p.bal)) +
     '<div class="inote" style="padding-bottom:0">Upcoming bills this cycle (to ' + fmtDate(p.to) + ")</div>" + items +
     infoRow("Total bills", "−" + money(p.total)) + (p.buffer ? infoRow("Keep at least (incl. maintenance float)", "−" + money(p.buffer)) : "") +
     (p.rentDue ? infoRow("Rent due before payday", "+" + money(p.rentDue)) : "") + infoRow("Scheduled payday deposit", signed(p.sched)) + (p.on ? "" : '<div class="inote">Payday transfers are switched off, so none are counted.</div>') +
     infoRow("Projected after payday", money(p.net)) +
     infoRow("Recommended net adjustment", p.adj ? signed(p.adj) : "None"));
 }
+// Spending and income on this account, payday to payday, so you can check what the bank import added and fix it.
+function acctTxRow(x) {
+  const tag = x.imported ? ' · <span class="ok">from bank file</span>' : "";
+  return '<li style="cursor:pointer" data-tx="' + x.kind + ":" + esc(x.id) + '"><div class="main"><div>' + esc(x.label) + '</div><div class="sub wrap">' + fmtDate(x.date) + (x.cat ? " · " + esc(x.cat) : "") + tag + '</div></div><span class="amt ' + (x.amt >= 0 ? "ok" : "bad") + '">' + signedMoney(x.amt) + "</span></li>";
+}
+function acctTxHtml(id) {
+  const P = nextPayday(), t = dayNum(today()), last = P > t ? P - 14 : P, rows = [];
+  ST.expenses.forEach((e) => { if (e.accountId === id && e.frequency === "once") rows.push({ kind: "e", id: e.id, date: e.date, label: e.description || "Spend", cat: e.spendCat || "", amt: -(e.amount || 0), imported: !!e.imported }); });
+  ST.income.forEach((i) => { if (i.accountId === id) rows.push({ kind: "i", id: i.id, date: i.date, label: i.source || "Income", cat: "", amt: i.amount || 0, imported: !!i.imported }); });
+  let h = "";
+  for (let k = -1; k < 3; k++) {
+    const end = last + 14 * -k, start = end - 14;
+    if (k === -1 && end - 14 > t) continue;
+    const list = rows.filter((r) => dayNum(r.date) > start && dayNum(r.date) <= end).sort((a, b) => b.date.localeCompare(a.date));
+    if (k === -1 && !list.length) continue;
+    const out = round2(list.filter((r) => r.amt < 0).reduce((s2, r) => s2 - r.amt, 0)), inn = round2(list.filter((r) => r.amt > 0).reduce((s2, r) => s2 + r.amt, 0));
+    h += '<div class="inote" style="padding-bottom:0"><b>' + fmtDate(isoFromDay(start + 1)) + " – " + fmtDate(isoFromDay(end)) + "</b> · out " + money(out) + " · in " + money(inn) + "</div>" +
+      (list.length ? '<ul class="list">' + list.map(acctTxRow).join("") + "</ul>" : '<div class="inote">Nothing recorded.</div>');
+  }
+  return infoSect("Transactions (tap one to fix it)", h);
+}
+document.addEventListener("click", (e) => {
+  const r = e.target.closest("[data-tx]"); if (!r) return;
+  const [k, id] = r.dataset.tx.split(":"), ov = r.closest(".overlay"); if (ov) ov.remove();
+  if (k === "e") startEdit("expenses", ST.expenses.find((x) => x.id === id)); else startEdit("income", ST.income.find((x) => x.id === id));
+});
 // Tap an account row to edit it (update its balance). Swiping right still works too.
 document.addEventListener("click", (e) => {
   const li = e.target.closest("#bankGroups li"); if (!li || e.target.closest("button, a, input, select")) return;
