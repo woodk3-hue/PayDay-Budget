@@ -920,7 +920,7 @@ const db = initializeFirestore(app, {
 /* =========================================================
    2. STATE
    ========================================================= */
-const ST = { acctActivity: [], income: [], expenses: [], goals: [], transfers: [], subscriptions: [], properties: [], bills: [], wishlist: [], settings: [], incomeSources: [], accounts: [], acctTransfers: [], banks: [], allotments: [], paydayMoves: [], groups: [] };
+const ST = { acctActivity: [], income: [], expenses: [], goals: [], transfers: [], subscriptions: [], properties: [], bills: [], wishlist: [], settings: [], incomeSources: [], accounts: [], acctTransfers: [], banks: [], allotments: [], paydayMoves: [], groups: [], rentStatements: [] };
 const CATEGORIES = ["Groceries","Eating out","Shopping","Clothes","Fuel","Transport","Bills","Subscriptions",
   "Health","Medication","Gym","Home","Property","Loan","Travel","Tech","Gifts","Kids","Beauty","Other"];
 const DEFAULT_GOALS = [
@@ -1099,7 +1099,8 @@ function startSync() {
     listen("allotments", "date", "desc"),
     listen("paydayMoves", "date", "desc"),
     listen("acctActivity", "date", "desc"),
-    listen("groups", "order", "asc")
+    listen("groups", "order", "asc"),
+    listen("rentStatements", "date")
   ];
   refreshAlertsButton();
   // Seed default goals once, the first time this account has none.
@@ -1196,7 +1197,7 @@ function downloadFile(name, type, text) {
 const plain = (rows) => rows.map((r) => { const o = {}; Object.keys(r).forEach((k) => { const v = r[k]; o[k] = v && typeof v === "object" && "seconds" in v ? new Date(v.seconds * 1000).toISOString() : v; }); return o; });
 $("exportJson").addEventListener("click", () => {
   const out = { exportedAt: new Date().toISOString(), app: "PayDay Budget", payFrequency: APP.payFrequency, currency: APP.currency };
-  ["accounts", "banks", "acctActivity", "acctTransfers", "income", "incomeSources", "expenses", "subscriptions", "bills", "properties", "goals", "transfers", "wishlist", "groups", "settings", "allotments", "paydayMoves"].forEach((k) => { out[k] = plain(ST[k] || []); });
+  ["accounts", "banks", "acctActivity", "acctTransfers", "income", "incomeSources", "expenses", "subscriptions", "bills", "properties", "goals", "transfers", "wishlist", "groups", "settings", "allotments", "paydayMoves", "rentStatements"].forEach((k) => { out[k] = plain(ST[k] || []); });
   downloadFile("payday-export-" + today() + ".json", "application/json", JSON.stringify(out, null, 2));
 });
 const csvCell = (v) => '"' + String(v ?? "").replace(/"/g, '""') + '"';
@@ -1451,8 +1452,58 @@ function propInfoHtml(id) {
   const flowRows = infoRow("Rent Coming In", money(propRentExpected(id))) + infoRow("Total Property Bills", "-" + money(costs)) + infoRow("Net Cashflow", money(rent - costs));
   const acctRows = infoRow("Account", esc(p.accountId ? acctName(p.accountId) : "None")) + infoRow("Current Bank Balance", money(q.pool)) + infoIf("Reserved Maintenance Float", q.float) +
     (buf ? infoRow("Target 3-Month Buffer", money(buf)) + infoRow("Saved Progress", money(Math.max(0, avail)) + " / " + money(buf) + " (" + Math.min(100, Math.round(Math.max(0, avail) / buf * 100)) + "%)") : "");
-  return infoSect("Rent & Cycle", rentRows) + infoSect(cycleName(f) + " Cashflow", flowRows) + infoSect("Account & Safety Buffer", acctRows);
+  return infoSect("Rent & Cycle", rentRows) + infoSect(cycleName(f) + " Cashflow", flowRows) + infoSect("Account & Safety Buffer", acctRows) + rsSectionHtml(id);
 }
+/* ---- Rent statements: what the property manager collected and deducted, kept for tax. Never changes balances. ---- */
+function fyStart(dateStr) {
+  const d = new Date(dateStr + "T00:00:00"), m0 = APP.taxStartMonth - 1;
+  const y = d.getMonth() >= m0 ? d.getFullYear() : d.getFullYear() - 1;
+  return y + "-" + String(m0 + 1).padStart(2, "0") + "-01";
+}
+const rsFees = (r) => round2((r.repairs || 0) + (r.mgmt || 0) + (r.other || 0));
+function rsRow(r) {
+  return '<li style="cursor:pointer" data-rs-edit="' + esc(r.id) + '"><div class="main"><div>' + fmtDate(r.date) + (r.note ? " · " + esc(r.note) : "") + '</div><div class="sub">Rent ' + money(r.gross) + " · fees " + money(rsFees(r)) + '</div></div><span class="amt ok">' + money(r.net) + "</span></li>";
+}
+function rsSectionHtml(id) {
+  const fy = fyStart(today()), list = ST.rentStatements.filter((r) => r.propertyId === id).sort((a, b) => b.date.localeCompare(a.date));
+  const yr = list.filter((r) => r.date >= fy), sum = (k) => round2(yr.reduce((t, r) => t + (k === "fees" ? rsFees(r) : r[k] || 0), 0));
+  const tot = yr.length ? infoRow("Rent collected (tax year)", money(sum("gross"))) + infoIf("Repairs & maintenance", sum("repairs")) + infoIf("Management fees", sum("mgmt")) + infoIf("Other fees", sum("other")) + infoRow("Paid to you", money(sum("net"))) : '<div class="inote">No statements this tax year yet.</div>';
+  return infoSect("Rent statements (for tax)", tot + (list.length ? '<ul class="list" style="margin-top:6px">' + list.slice(0, 12).map(rsRow).join("") + "</ul>" : "") +
+    '<button class="plain" style="width:100%;margin-top:8px" data-rs-add="' + esc(id) + '">Add rent statement</button>');
+}
+function rsNum(form, k) { return round2(parseFloat(form.elements[k].value) || 0); }
+function rsCalc(form) { const n = round2(rsNum(form, "gross") - rsNum(form, "repairs") - rsNum(form, "mgmt") - rsNum(form, "other")); if (!form.dataset.netTouched) form.elements.net.value = n.toFixed(2); }
+function rsField(label, name, val) { return '<label>' + label + '<input type="number" step="0.01" min="0" inputmode="decimal" name="' + name + '" value="' + (val ? Number(val).toFixed(2) : "") + '"></label>'; }
+function openRentStatement(propId, rec) {
+  document.querySelectorAll(".overlay.sheet").forEach((o) => o.remove());
+  const r = rec || {}, wrap = document.createElement("div");
+  wrap.className = "overlay sheet";
+  wrap.innerHTML = '<div class="card" style="max-height:88vh;overflow-y:auto"><h3>' + (rec ? "Edit" : "Add") + " rent statement · " + esc(propName(propId)) + '</h3><p class="note" style="margin:0 0 6px">Copy the totals from the statement. This is kept for tax and doesn\'t change any balance.</p><form class="sec" id="rsForm">' +
+    '<label>Statement date<input type="date" name="date" required value="' + esc(r.date || today()) + '"></label>' +
+    rsField("Rent collected (Money in)", "gross", r.gross) + rsField("Repairs & maintenance", "repairs", r.repairs) + rsField("Management fee", "mgmt", r.mgmt) + rsField("Other fees (statement fee etc.)", "other", r.other) + rsField("Paid to you", "net", r.net) +
+    '<label class="full">Note<input name="note" placeholder="e.g. Statement #18" value="' + esc(r.note || "") + '"></label>' +
+    (rec ? "" : '<label class="check full"><input type="checkbox" name="setLast" checked> Also set this as the last rent received</label>') +
+    '</form><div class="actions">' + (rec ? '<button class="plain bad" data-rs-del>Delete</button>' : "") + '<button class="plain" data-x>Cancel</button><button data-rs-save>Save</button></div></div>';
+  const form = wrap.querySelector("#rsForm");
+  form.addEventListener("input", (e) => { if (e.target.name === "net") form.dataset.netTouched = "1"; else if (e.target.type === "number") rsCalc(form); });
+  wrap.addEventListener("click", (e) => {
+    const d = e.target.dataset;
+    if (e.target === wrap || d.x !== undefined) { wrap.remove(); return; }
+    if (d.rsDel !== undefined) { showInlineConfirm("Delete this rent statement?", () => { remove("rentStatements", rec.id); wrap.remove(); }); return; }
+    if (d.rsSave === undefined) return;
+    if (!form.elements.date.value || !rsNum(form, "gross")) { toast("Enter the date and the rent collected."); return; }
+    const data = { propertyId: propId, date: form.elements.date.value, gross: rsNum(form, "gross"), repairs: rsNum(form, "repairs"), mgmt: rsNum(form, "mgmt"), other: rsNum(form, "other"), net: rsNum(form, "net"), note: form.elements.note.value.trim() };
+    save("rentStatements", rec ? rec.id : null, data);
+    if (!rec && form.elements.setLast.checked && data.net) save("properties", propId, { rentLastAmount: data.net, rentLastDate: data.date });
+    toast("Rent statement saved."); wrap.remove();
+  });
+  document.body.appendChild(wrap);
+}
+document.addEventListener("click", (e) => {
+  const a = e.target.closest("[data-rs-add]"); if (a) { openRentStatement(a.dataset.rsAdd); return; }
+  const ed = e.target.closest("[data-rs-edit]"); if (ed) { const r = ST.rentStatements.find((x) => x.id === ed.dataset.rsEdit); if (r) openRentStatement(r.propertyId, r); }
+});
+
 function showInfo(title, html) {
   const wrap = document.createElement("div");
   wrap.className = "overlay sheet";
@@ -2981,13 +3032,39 @@ function acctInfoHtml(id) {
   const a = acctById(id); if (!a) return "";
   const p = acctProjection(a), signed = (n) => (n >= 0 ? "+" : "−") + money(Math.abs(n));
   const items = p.bills.length ? p.bills.map((b) => '<div class="irow"><span>' + esc(b.name) + " · " + fmtDate(b.date) + "</span><b>−" + money(b.amount) + "</b></div>").join("") : '<div class="inote">Nothing due before payday.</div>';
-  return recentMovesHtml(id) + infoSect("Before next payday", infoRow("Current balance", money(p.bal)) +
+  return acctTxHtml(id) + recentMovesHtml(id) + infoSect("Before next payday", infoRow("Current balance", money(p.bal)) +
     '<div class="inote" style="padding-bottom:0">Upcoming bills this cycle (to ' + fmtDate(p.to) + ")</div>" + items +
     infoRow("Total bills", "−" + money(p.total)) + (p.buffer ? infoRow("Keep at least (incl. maintenance float)", "−" + money(p.buffer)) : "") +
     (p.rentDue ? infoRow("Rent due before payday", "+" + money(p.rentDue)) : "") + infoRow("Scheduled payday deposit", signed(p.sched)) + (p.on ? "" : '<div class="inote">Payday transfers are switched off, so none are counted.</div>') +
     infoRow("Projected after payday", money(p.net)) +
     infoRow("Recommended net adjustment", p.adj ? signed(p.adj) : "None"));
 }
+// Spending and income on this account, payday to payday, so you can check what the bank import added and fix it.
+function acctTxRow(x) {
+  const tag = x.imported ? ' · <span class="ok">from bank file</span>' : "";
+  return '<li style="cursor:pointer" data-tx="' + x.kind + ":" + esc(x.id) + '"><div class="main"><div>' + esc(x.label) + '</div><div class="sub wrap">' + fmtDate(x.date) + (x.cat ? " · " + esc(x.cat) : "") + tag + '</div></div><span class="amt ' + (x.amt >= 0 ? "ok" : "bad") + '">' + signedMoney(x.amt) + "</span></li>";
+}
+function acctTxHtml(id) {
+  const P = nextPayday(), t = dayNum(today()), last = P > t ? P - 14 : P, rows = [];
+  ST.expenses.forEach((e) => { if (e.accountId === id && e.frequency === "once") rows.push({ kind: "e", id: e.id, date: e.date, label: e.description || "Spend", cat: e.spendCat || "", amt: -(e.amount || 0), imported: !!e.imported }); });
+  ST.income.forEach((i) => { if (i.accountId === id) rows.push({ kind: "i", id: i.id, date: i.date, label: i.source || "Income", cat: "", amt: i.amount || 0, imported: !!i.imported }); });
+  let h = "";
+  for (let k = -1; k < 3; k++) {
+    const end = last + 14 * -k, start = end - 14;
+    if (k === -1 && end - 14 > t) continue;
+    const list = rows.filter((r) => dayNum(r.date) > start && dayNum(r.date) <= end).sort((a, b) => b.date.localeCompare(a.date));
+    if (k === -1 && !list.length) continue;
+    const out = round2(list.filter((r) => r.amt < 0).reduce((s2, r) => s2 - r.amt, 0)), inn = round2(list.filter((r) => r.amt > 0).reduce((s2, r) => s2 + r.amt, 0));
+    h += '<div class="inote" style="padding-bottom:0"><b>' + fmtDate(isoFromDay(start + 1)) + " – " + fmtDate(isoFromDay(end)) + "</b> · out " + money(out) + " · in " + money(inn) + "</div>" +
+      (list.length ? '<ul class="list">' + list.map(acctTxRow).join("") + "</ul>" : '<div class="inote">Nothing recorded.</div>');
+  }
+  return infoSect("Transactions (tap one to fix it)", h);
+}
+document.addEventListener("click", (e) => {
+  const r = e.target.closest("[data-tx]"); if (!r) return;
+  const [k, id] = r.dataset.tx.split(":"), ov = r.closest(".overlay"); if (ov) ov.remove();
+  if (k === "e") startEdit("expenses", ST.expenses.find((x) => x.id === id)); else startEdit("income", ST.income.find((x) => x.id === id));
+});
 // Tap an account row to edit it (update its balance). Swiping right still works too.
 document.addEventListener("click", (e) => {
   const li = e.target.closest("#bankGroups li"); if (!li || e.target.closest("button, a, input, select")) return;
