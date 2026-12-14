@@ -494,6 +494,7 @@ input[type=file]{padding:9px 12px}
     <div class="card"><h2>Spending categories</h2><div class="chips" id="catManage"></div><button id="addCatBtn" class="ghost" style="margin-top:6px">+ Add category</button></div>
     <div class="card"><h2>Bank import day</h2><p class="note" id="impNote" style="margin-bottom:8px"></p>
       <label>Remind me<select id="impDay"><option value="pay">On my payday</option><option value="1">Monday</option><option value="2">Tuesday</option><option value="3">Wednesday</option><option value="4">Thursday</option><option value="5" selected>Friday</option><option value="6">Saturday</option><option value="0">Sunday</option></select></label>
+      <label style="margin-top:8px">Ignore bank lines before<input type="date" id="impStart"></label>
       <div style="display:flex;gap:8px;margin-top:8px"><button id="impSave" class="plain" style="flex:1">Save</button><button id="impOff" class="plain" style="flex:1">Turn off</button></div>
     </div>
     <div class="card"><h2>Pay & region</h2>
@@ -593,7 +594,7 @@ input[type=file]{padding:9px 12px}
     </div>
     <div id="bankGroups" data-sid="banks"></div>
     <div class="card" data-sid="activity"><h2>Recent activity</h2><ul class="list" id="activityList"></ul></div>
-    <div class="card" data-sid="import"><h2>Bank import</h2><p class="note">On payday, pick the CSV from each bank account (all together). PayDay matches them, adds anything missing and shows a summary.</p><button id="bankImportBtn" class="plain" style="width:100%;margin-top:8px">Payday import</button><div class="isect">Fortnights</div><ul class="list" id="impLog"></ul><details class="sec"><summary>Which accounts do I import?</summary><div id="impAccts" style="margin-top:6px"></div></details></div>
+    <div class="card" data-sid="import"><h2>Bank import</h2><p class="note">Whenever you like, choose the statements for all your accounts (any dates). PayDay adds what is new, skips what it already has, and ticks off each fortnight below.</p><button id="bankImportBtn" class="plain" style="width:100%;margin-top:8px">Import bank files</button><div class="isect">Fortnights</div><ul class="list" id="impLog"></ul><details class="sec"><summary>Which accounts do I import?</summary><div id="impAccts" style="margin-top:6px"></div></details></div>
     <div class="card" data-sid="payday">
       <h2>Payday transfers (optional)</h2>
       <label class="check"><input type="checkbox" id="paydayOn"> Run my payday transfers when I log my pay</label>
@@ -4578,8 +4579,7 @@ function openPaydayImport(range) {
   pxStep1();
 }
 function pxStep1(msg) {
-  const r = px.range || impRange("");
-  biShell('<h3>Payday import</h3><p class="note" style="margin:0 0 8px">Download a CSV (or PDF) from each bank account for <b>' + fmtLong(r.from) + " to " + (r.to ? fmtLong(r.to) : "today") + "</b>, then choose all the files together. If a bank only does whole months (like Up), pick each month that overlaps; anything outside these dates is ignored. Nothing leaves this device.</p>" +
+  biShell('<h3>Import bank files</h3><p class="note" style="margin:0 0 8px">Choose the statements (CSV or PDF) for all your accounts at once. Any dates are fine, e.g. last month plus this month so far; overlaps are counted once and anything already in PayDay is skipped. Lines before ' + fmtLong(impStart()) + " are ignored.</p>" +
     '<label class="sec">Bank files<input type="file" id="pxFile" accept=".csv,text/csv,.txt,.pdf,application/pdf" multiple></label>' +
     (msg ? '<p class="note bad" style="margin:8px 0 0">' + esc(msg) + "</p>" : "") +
     '<button class="ghost" style="margin-top:6px" data-px-single>One file, choose columns myself</button><div class="actions"><button class="plain" data-bi-close>Cancel</button><button data-px-read>Read files</button></div>');
@@ -4623,8 +4623,7 @@ function pxStart() {
 }
 function pxLoad() {
   const f = px.queue[px.i];
-  const rg = px.range || impRange("");
-  bi = { acct: f.acct, files: f.files || [f], header: f.header, map: f.map, res: null, queue: true, step: 3, minDate: rg.from, maxDate: rg.to || "" };
+  bi = { acct: f.acct, files: f.files || [f], header: f.header, map: f.map, res: null, queue: true, step: 3, minDate: impStart(), maxDate: "" };
   px.cur = { acct: f.acct, name: f.name, added: 0, out: 0, inn: 0, fixed: 0, moves: 0 };
 }
 function pxRun() {
@@ -4640,7 +4639,9 @@ function pxRun() {
     r.unmatched.forEach((x) => { if (biAdd(x, f.acct, x.amount < 0 ? suggestCat(x.desc) || "Other" : "")) { px.cur.added++; if (x.amount < 0) px.cur.out += -x.amount; else px.cur.inn += x.amount; } });
     const ac = acctById(f.acct), was = ac ? ac.balance || 0 : 0;
     // Bank balance is the truth: update PayDay to match (only for an up-to-date file, not a past fortnight).
-    if (r.bal && ac && !bi.maxDate && Math.abs(r.bal.value - was) > 0.004) { save("accounts", f.acct, { balance: round2(r.bal.value) }); px.cur.balWas = was; }
+    // Only from a recent file: an old statement on its own must not wind the balance back.
+    const recent = r.bal && dayNum(r.bal.date) >= dayNum(today()) - 10 && r.bal.date >= impThrough(f.acct);
+    if (r.bal && ac && recent && Math.abs(r.bal.value - was) > 0.004) { save("accounts", f.acct, { balance: round2(r.bal.value) }); px.cur.balWas = was; }
     px.summary.push({ ...px.cur, total: r.total, matched: r.matched, bal: r.bal, to: r.to, from: r.from, pdOnly: r.pdOnly.length });
     px.i++;
   }
@@ -4664,7 +4665,7 @@ function pxSummary() {
     const bal = s2.balWas !== undefined && s2.bal ? '<br><small class="ok">Balance updated to ' + money(s2.bal.value) + " (was " + money(s2.balWas) + ")</small>" : s2.bal && a ? (Math.abs(diff) > 0.004 ? '<br><small>Bank balance ' + money(s2.bal.value) + " vs PayDay " + money(a.balance || 0) + '</small> <button class="ghost" style="min-height:32px;padding:0;font-size:13px" data-px-setbal="' + esc(s2.acct) + ":" + s2.bal.value + '">Set to ' + money(s2.bal.value) + "</button>" : '<br><small class="ok">Balance matches the bank (' + money(s2.bal.value) + ")</small>") : "";
     return '<div class="irow"><span>' + esc(name) + '<br><small style="color:var(--muted)">' + esc(parts.join(" · ")) + "</small>" + bal + "</span><b></b></div>" + chg;
   }).join("");
-  biShell('<h3>Payday import done</h3><p class="note" style="margin:0 0 6px">Added items are filed under the categories I guessed. Change any in Stats → Where my spending went.</p>' + rows + '<div class="actions"><button data-px-done>Done</button></div>');
+  biShell('<h3>Import done</h3><p class="note" style="margin:0 0 6px">Added items are filed under the categories I guessed. Change any in Stats → Where my spending went.</p>' + rows + '<div class="actions"><button data-px-done>Done</button></div>');
 }
 function pxDone() {
   const th = {}; px.summary.forEach((s2) => { if (s2.to && s2.acct) th[s2.acct] = s2.to; });
@@ -4704,9 +4705,17 @@ function impDueDate() {
   return isoFromDay(a + 14 * Math.floor((t - a) / 14));
 }
 // The fortnight that ended on the last payday: is every account you import ticked off yet?
+const impStart = () => impSetting().start || "2026-11-04";
+// Is this account covered from start to upto by its imports (several imports joined if they meet)?
+function impCovered(log, id, start, upto) {
+  const iv = log.filter((x) => x.acct === id).map((x) => [dayNum(x.from), dayNum(x.to)]).sort((a, b) => a[0] - b[0]), m = [];
+  iv.forEach((v) => { const l = m[m.length - 1]; if (l && v[0] <= l[1] + 4) l[1] = Math.max(l[1], v[1]); else m.push(v.slice()); });
+  const s0 = Math.max(start, dayNum(impStart()));
+  return m.some((v) => v[0] <= s0 + 3 && v[1] >= upto - 3);
+}
 function impDueStatus() {
   const end = impPayDue(), start = end - 14, t = dayNum(today()), log = Object.values(impSetting().log || {}), ids = impAccts();
-  const ok = (id) => log.some((x) => x.acct === id && dayNum(x.from) <= start + 3 && dayNum(x.to) >= Math.min(end, t) - 3);
+  const ok = (id) => impCovered(log, id, start, Math.min(end, t));
   return { from: isoFromDay(start), to: isoFromDay(end), total: ids.length, pending: ids.filter((id) => !ok(id)).map(acctById) };
 }
 function renderImportDue() {
@@ -4715,6 +4724,7 @@ function renderImportDue() {
   if (show) $("importDueText").textContent = fmtLong(st.from) + " to " + fmtLong(st.to) + ": " + (st.total - st.pending.length) + " of " + st.total + " accounts imported. Still to do: " + st.pending.map((a) => a.name).join(", ") + ".";
 }
 function renderImportSetting() {
+  if (document.activeElement !== $("impStart")) $("impStart").value = impStart();
   const s = impSetting(), dd = impDueDate();
   $("impNote").textContent = s.enabled && s.mode === "payday" ? "On: a reminder appears on Home each payday" + (dd ? ". Last due " + fmtLong(dd) + "." : ".") : s.enabled ? "On: a reminder appears on Home every second " + ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][s.weekday] + (dd ? ". Last due " + fmtLong(dd) + "." : ".") : "Off. Pick a day and I'll remind you on Home every second week to import your bank files.";
   if (s.enabled && document.activeElement !== $("impDay")) $("impDay").value = s.mode === "payday" ? "pay" : String(s.weekday);
@@ -4724,14 +4734,15 @@ $("impSave").addEventListener("click", () => {
   const wd = Number($("impDay").value), now = new Date(), diff = (wd - now.getDay() + 7) % 7;
   setDoc(doc(db, "users", uid, "settings", "bankImport"), { enabled: true, mode: "weekday", weekday: wd, anchor: isoFromDay(dayNum(today()) + diff), updated: serverTimestamp() }, { merge: true }).catch((e) => toast("Save failed: " + e.message));
 });
+$("impStart").addEventListener("change", (e) => { if (e.target.value) setDoc(doc(db, "users", uid, "settings", "bankImport"), { start: e.target.value, updated: serverTimestamp() }, { merge: true }).catch((err) => toast("Save failed: " + err.message)); });
 $("impOff").addEventListener("click", () => setDoc(doc(db, "users", uid, "settings", "bankImport"), { enabled: false, updated: serverTimestamp() }, { merge: true }).catch((e) => toast("Save failed: " + e.message)));
-$("importDueBtn").addEventListener("click", () => { const st = impDueStatus(); openPaydayImport({ from: st.from, to: "" }); });
+$("importDueBtn").addEventListener("click", () => { const st = impDueStatus(); openPaydayImport(); });
 // Which payday-to-payday fortnights have been imported, per account, so a missed one can be imported later.
 function impLogRow(f) {
   const st = f.missing.length === 0 ? '<span class="ok">Done</span>' : f.missing.length < f.total ? '<span class="bad">Partly</span>' : '<span class="bad">Not done</span>';
   const chip = (a, done) => '<span class="' + (done ? "ok" : "bad") + '" style="white-space:nowrap">' + (done ? "✓ " : "○ ") + esc(a.name) + (done ? "" : " (pending)") + "</span>";
   const miss = '<div class="sub wrap" style="margin-top:4px;display:flex;flex-wrap:wrap;gap:4px 12px">' + f.accts.map((a) => chip(a, !f.missing.includes(a))).join("") + "</div>";
-  const btn = f.missing.length ? '<button class="ghost" data-imp-from="' + f.from + '" data-imp-to="' + (f.soFar ? "" : f.to) + '">Import</button>' : "";
+  const btn = f.missing.length ? '<button class="ghost" data-imp-from="' + f.from + '">Import</button>' : "";
   return '<li><div class="main"><div>' + fmtDate(f.from) + " – " + fmtDate(f.to) + '</div><div class="sub">' + (f.soFar ? "This fortnight, so far: " : "") + st + "</div>" + miss + "</div>" + btn + "</li>";
 }
 // Accounts you import from the bank each fortnight (all of them unless you untick some).
@@ -4746,10 +4757,10 @@ function renderImportLog() {
   const ids = impAccts();
   renderImpAccts();
   if (!ids.length) { el.innerHTML = '<li><div class="main"><div class="sub">Choose the accounts you import below.</div></div></li>'; return; }
-  const P = nextPayday(), t = dayNum(today()), rows = [], first = log.length ? Math.min(...log.map((x) => dayNum(x.from))) : P - 14;
-  for (let k = 0; k < 8; k++) {
+  const P = nextPayday(), t = dayNum(today()), rows = [], first = dayNum(impStart());
+  for (let k = 0; k < 26; k++) {
     const end = P - 14 * k, start = end - 14, upto = Math.min(end, t);
-    const ok = (id) => log.some((x) => x.acct === id && dayNum(x.from) <= start + 3 && dayNum(x.to) >= upto - 3);
+    const ok = (id) => impCovered(log, id, start, upto);
     if (k > 0 && end <= first + 3) break;
     rows.push({ from: isoFromDay(start), to: isoFromDay(end), soFar: end > t, total: ids.length, accts: ids.map(acctById), missing: ids.filter((id) => !ok(id)).map(acctById) });
   }
@@ -4759,7 +4770,7 @@ $("impAccts").addEventListener("change", () => {
   const ids = [...document.querySelectorAll("[data-imp-acct]")].filter((c) => c.checked).map((c) => c.dataset.impAcct);
   setDoc(doc(db, "users", uid, "settings", "bankImport"), { accts: ids, updated: serverTimestamp() }, { merge: true }).catch((e) => toast("Save failed: " + e.message));
 });
-$("impLog").addEventListener("click", (e) => { const d = e.target.dataset; if (d.impFrom) openPaydayImport({ from: d.impFrom, to: d.impTo }); });
+$("impLog").addEventListener("click", (e) => { const d = e.target.dataset; if (d.impFrom) openPaydayImport(); });
 
 /* =========================================================
    SMART DUE DATE — pick the next due date, or work it out from the last payment
