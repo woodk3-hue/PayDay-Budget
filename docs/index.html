@@ -435,8 +435,11 @@ input[type=file]{padding:9px 12px}
       <ul class="list" id="upcomingList"></ul>
     </div>
     <div class="card" data-sid="spend">
-      <h2 data-pl="Spending by category (this {noun})">Spending by category (this fortnight)</h2>
-      <ul class="list" id="catList"></ul>
+      <h2>Spending</h2>
+      <select id="hsAcct" style="text-align:left"></select>
+      <div class="sec toggle" id="hsPer"><button data-hs-per="f" class="on">Fortnight</button><button data-hs-per="m">Month</button><button data-hs-per="y">Year</button></div>
+      <div class="grid" style="margin-top:8px"><div class="stat"><small>In</small><b class="ok" id="hsIn">$0.00</b></div><div class="stat"><small>Out</small><b class="bad" id="hsOut">$0.00</b></div></div>
+      <ul class="list" id="catList" style="margin-top:8px"></ul>
     </div>
     <button id="homeReorderBtn" class="ghost" style="margin-top:4px">Reorder panels</button>
   </section>
@@ -1389,15 +1392,49 @@ function renderHome() {
   $("periodTitle").textContent = last ? "Pay of " + fmtDate(last.date) + " · " + PF().noun + " " + fmtDate(p.start) + " – " + fmtDate(p.end) : "This " + PF().noun + " · " + fmtDate(p.start) + " – " + fmtDate(p.end);
   $("periodNote").textContent = last ? "Next pay due " + long(isoFromDay(nextPayday())) + "." : "Pay for this " + PF().noun + " is due " + long(isoFromDay(dayNum(p.end) + PAY_LAG)) + ".";
 
+  renderHomeSpend();
+}
+/* ---- Home "Spending" card: pick an account and fortnight/month/year; shows In, Out and spending by category (tap to see purchases) ---- */
+const hs = { acct: null, per: "f", open: "" };
+try { const v = JSON.parse(localStorage.getItem("hsPick") || "null"); if (v) { hs.acct = v.acct; hs.per = v.per || "f"; } } catch (e) {}
+function hsSave() { try { localStorage.setItem("hsPick", JSON.stringify({ acct: hs.acct, per: hs.per })); } catch (e) {} }
+function hsRange() {
+  const t = today(), d = new Date(t + "T00:00:00");
+  if (hs.per === "m") return [new Date(d.getFullYear(), d.getMonth(), 1).toLocaleDateString("en-CA"), t];
+  if (hs.per === "y") return [d.getFullYear() + "-01-01", t];
+  const p = currentPeriod(); return [p.start, p.end];
+}
+function hsCat(e) { return e.spendCat || e.category || "Other"; }
+function hsAcctOpt(a) { return '<option value="' + esc(a.id) + '"' + (a.id === hs.acct ? " selected" : "") + ">" + esc(a.name) + "</option>"; }
+function hsBuyRow(e) {
+  return '<li style="cursor:pointer;padding-left:16px" data-tx="e:' + esc(e.id) + '"><div class="main"><div>' + esc(e.description || "Spend") + '</div><div class="sub">' + fmtDate(e.date) + '</div></div><span class="amt bad">' + money(e.amount) + "</span></li>";
+}
+function catRow(r, max, buys) {
+  const pct = max ? Math.round((r[1] / max) * 100) : 0, isOpen = hs.open === r[0];
+  return '<li style="cursor:pointer" data-hs-cat="' + esc(r[0]) + '"><div class="main"><div>' + esc(r[0]) + (isOpen ? " ▾" : " ›") + '</div><div class="bar"><span style="width:' + pct + '%"></span></div></div><span class="amt">' + money(r[1]) + "</span></li>" +
+    (isOpen ? buys.filter((e) => hsCat(e) === r[0]).map(hsBuyRow).join("") : "");
+}
+function renderHomeSpend() {
+  if (!$("hsAcct")) return;
+  if (hs.acct !== "all" && !acctById(hs.acct)) { const ev = ST.accounts.find((a) => /everyday/i.test(a.name || "")); hs.acct = ev ? ev.id : ST.accounts.length ? "all" : null; }
+  $("hsAcct").innerHTML = '<option value="all"' + (hs.acct !== "all" && hs.acct ? "" : " selected") + ">All accounts</option>" + ST.accounts.map(hsAcctOpt).join("");
+  document.querySelectorAll("[data-hs-per]").forEach((b) => b.classList.toggle("on", b.dataset.hsPer === hs.per));
+  const [from, to] = hsRange(), mine = (x) => (hs.acct === "all" || x.accountId === hs.acct) && x.date >= from && x.date <= to;
+  const buys = ST.expenses.filter((e) => e.frequency === "once" && mine(e)).sort((a, b) => b.date.localeCompare(a.date));
+  const inn = ST.income.filter(mine).reduce((t, i) => t + (i.amount || 0), 0), out = buys.reduce((t, e) => t + (e.amount || 0), 0);
+  $("hsIn").textContent = money(round2(inn)); $("hsOut").textContent = money(round2(out));
   const byCat = {};
-  spentRows.forEach((e) => { byCat[e.category] = (byCat[e.category] || 0) + e.amount; });
+  buys.forEach((e) => { byCat[hsCat(e)] = (byCat[hsCat(e)] || 0) + e.amount; });
   const rows = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
-  $("catList").innerHTML = rows.length ? rows.map((r) => catRow(r, rows[0][1])).join("") : '<li class="empty">No one-off spending yet.</li>';
+  $("catList").innerHTML = rows.length ? rows.map((r) => catRow(r, rows[0][1], buys)).join("") : '<li class="empty">No spending here yet. Import a bank file to fill this in.</li>';
 }
-function catRow(r, max) {
-  const pct = max ? Math.round((r[1] / max) * 100) : 0;
-  return '<li><div class="main"><div>' + esc(r[0]) + '</div><div class="bar"><span style="width:' + pct + '%"></span></div></div><span class="amt">' + money(r[1]) + '</span></li>';
-}
+document.addEventListener("change", (e) => { if (e.target.id === "hsAcct") { hs.acct = e.target.value; hs.open = ""; hsSave(); renderHomeSpend(); } });
+document.addEventListener("click", (e) => {
+  const pb = e.target.closest("[data-hs-per]");
+  if (pb) { hs.per = pb.dataset.hsPer; hs.open = ""; hsSave(); renderHomeSpend(); return; }
+  const cr = e.target.closest("[data-hs-cat]");
+  if (cr) { hs.open = hs.open === cr.dataset.hsCat ? "" : cr.dataset.hsCat; renderHomeSpend(); }
+});
 
 // Suggestions for the "what is this income?" box: your income sources and anything already logged. Any text is allowed.
 function incomeSourceNames() {
