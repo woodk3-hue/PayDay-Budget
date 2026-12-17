@@ -362,6 +362,7 @@ body[data-view=home] nav:not(.hidden)+.fab{display:flex}
 .toggle{display:flex;background:var(--tile);border-radius:12px;padding:3px;box-shadow:inset 0 0 0 .5px var(--line)}
 .toggle button{flex:1;background:none;box-shadow:none;color:var(--ink);min-height:34px;border-radius:9px;font-size:13px;font-weight:500;padding:0}
 .toggle button.on{background:var(--pill);font-weight:600;box-shadow:inset 0 1px 0 var(--edge),0 3px 8px rgba(0,0,0,.12)}
+.toggle.chips button.on{color:var(--brand)}
 
 .badge{font-size:11px;margin-left:4px;font-weight:600;padding:3px 8px;border-radius:99px;background:var(--fill);color:var(--muted);white-space:nowrap}
 .badge.soon{background:var(--red-soft);color:var(--red)}
@@ -427,6 +428,7 @@ input[type=file]{padding:9px 12px}
       <h2>Wishlist & goals</h2>
       <ul class="list" id="homeGoalList"></ul>
     </div>
+    <div class="card hidden" id="potCard" style="border-left:4px solid var(--brand)"><h2>Ready to move</h2><ul class="list" id="potList"></ul></div>
     <div class="card hidden" data-sid="manual" id="manualCard"><h2>Bills you pay yourself</h2><ul class="list" id="manualList"></ul></div>
     <div class="card" data-sid="upcoming">
       <h2>Coming up (next 14 days)</h2>
@@ -490,6 +492,8 @@ input[type=file]{padding:9px 12px}
       <p class="note" style="margin-bottom:8px">Download a copy to check against your bank. The files contain your finances, so only share them with someone you trust.</p>
       <button id="exportJson" class="plain" style="width:100%">Export my data (.json)</button>
       <button id="exportCsv" class="plain" style="width:100%;margin-top:8px">Export account activity (.csv)</button>
+      <button id="importUpdateBtn" class="plain" style="width:100%;margin-top:8px">Import an update (.json)</button>
+      <input type="file" id="importUpdateFile" accept=".json,application/json" class="hidden">
     </div>
     <div class="card"><h2>Spending categories</h2><div class="chips" id="catManage"></div><button id="addCatBtn" class="ghost" style="margin-top:6px">+ Add category</button></div>
     <div class="card"><h2>Bank import day</h2><p class="note" id="impNote" style="margin-bottom:8px"></p>
@@ -590,7 +594,7 @@ input[type=file]{padding:9px 12px}
     <button id="acctReorderBtn" class="ghost" style="margin-bottom:8px">Reorder panels</button>
     <div class="card" data-sid="total">
       <h2>All accounts</h2>
-      <div class="grid"><div class="stat"><small>Total balance</small><b id="acTotal">$0</b></div></div>
+      <div class="grid"><div class="stat"><small>Total balance</small><b id="acTotal">$0</b></div><div class="stat hidden" id="acOffsetTile"><small>Offsets save a year</small><b id="acOffset">$0</b></div></div>
     </div>
     <div id="bankGroups" data-sid="banks"></div>
     <div class="card" data-sid="activity"><h2>Recent activity</h2><ul class="list" id="activityList"></ul></div>
@@ -856,6 +860,10 @@ input[type=file]{padding:9px 12px}
         <label class="full">Bank<select name="bankId" class="bankSel"></select></label>
         <label class="full">Current balance<input type="number" name="balance" step="0.01" inputmode="decimal" required value="0"></label>
         <label class="full">Keep at least (optional)<input type="number" name="minBuffer" step="1" min="0" inputmode="decimal" placeholder="e.g. 200"></label>
+        <label class="check full"><input type="checkbox" name="isOffset" id="acctIsOffset"> Offset account (linked to a loan)</label>
+        <label class="full hidden" id="acctRateWrap">Loan interest rate (% a year)<input type="number" name="offsetRate" step="0.01" min="0" inputmode="decimal" placeholder="e.g. 6.89"></label>
+        <label>Remind me at (optional)<input type="number" name="alertAt" step="1" min="0" inputmode="decimal" placeholder="e.g. 5000"></label>
+        <label>Reminder note<input name="alertNote" placeholder="e.g. Move $5,000 to the caravan loan"></label>
         <button class="full" type="submit" id="acctSubmit">Save account</button>
       </form>
     </div>
@@ -1200,6 +1208,37 @@ $("exportJson").addEventListener("click", () => {
   const out = { exportedAt: new Date().toISOString(), app: "PayDay Budget", payFrequency: APP.payFrequency, currency: APP.currency };
   ["accounts", "banks", "acctActivity", "acctTransfers", "income", "incomeSources", "expenses", "subscriptions", "bills", "properties", "goals", "transfers", "wishlist", "groups", "settings", "allotments", "paydayMoves", "rentStatements"].forEach((k) => { out[k] = plain(ST[k] || []); });
   downloadFile("payday-export-" + today() + ".json", "application/json", JSON.stringify(out, null, 2));
+});
+/* ---- Import an update: applies a prepared list of changes ({ kind: "payday-update", ops: [...] }) after you confirm ---- */
+const UPDATE_COLLECTIONS = ["accounts", "banks", "acctTransfers", "incomeSources", "expenses", "subscriptions", "bills", "properties", "goals", "wishlist", "groups", "settings"];
+function updateOpValid(o) {
+  return o && UPDATE_COLLECTIONS.includes(o.collection) && ["set", "update", "delete"].includes(o.op) && (o.op === "set" || typeof o.id === "string") && (o.op === "delete" || (o.data && typeof o.data === "object"));
+}
+function updateSummary(ops) {
+  const n = { set: 0, update: 0, delete: 0 };
+  ops.forEach((o) => { n[o.op]++; });
+  return n.set + " to add, " + n.update + " to change, " + n.delete + " to remove";
+}
+function applyUpdate(ops) {
+  const batch = writeBatch(db);
+  ops.forEach((o) => {
+    const ref = o.id ? doc(db, "users", uid, o.collection, o.id) : doc(col(o.collection));
+    if (o.op === "delete") batch.delete(ref);
+    else if (o.op === "update") batch.update(ref, { ...o.data, updated: serverTimestamp() });
+    else batch.set(ref, { ...o.data, created: serverTimestamp() }, { merge: true });
+  });
+  batch.commit().then(() => toast("Update applied.")).catch((err) => toast("Update failed: " + err.message));
+}
+$("importUpdateBtn").addEventListener("click", () => $("importUpdateFile").click());
+$("importUpdateFile").addEventListener("change", (e) => {
+  const f = e.target.files[0]; e.target.value = "";
+  if (!f) return;
+  f.text().then((txt) => {
+    let u; try { u = JSON.parse(txt); } catch (err) { toast("That file isn't valid JSON."); return; }
+    const ops = u && u.kind === "payday-update" && Array.isArray(u.ops) ? u.ops : null;
+    if (!ops || !ops.length || ops.length > 450 || !ops.every(updateOpValid)) { toast("That isn't a PayDay update file."); return; }
+    showInlineConfirm((u.title ? u.title + ": " : "Apply this update: ") + updateSummary(ops) + ". Export your data first if you want a backup.", () => applyUpdate(ops), "Apply");
+  });
 });
 const csvCell = (v) => '"' + String(v ?? "").replace(/"/g, '""') + '"';
 $("exportCsv").addEventListener("click", () => {
@@ -2542,7 +2581,7 @@ function payBaseline() {
 function checkSurplus(d) {
   const usual = payBaseline();
   if (!isWages(d) || !(usual > 0) || !(d.amount > usual + 0.005)) return false;
-  openSurplus(round2(d.amount - usual), d.amount, usual);
+  openSurplus(round2(d.amount - usual), d.amount, usual, d.accountId || "");
   return true;
 }
 function spTargets() {
@@ -2556,13 +2595,18 @@ function spEvenly(keys) {
   sp.amounts = {};
   keys.forEach((k) => { sp.amounts[k] = each; });
 }
-function openSurplus(surplus, pay, baseline) {
-  sp = { surplus: surplus, pay: pay, baseline: baseline, mode: smartItems().length || bufferAccount() ? "smart" : wishOpen().length ? "top" : "keep", pct: 100, amounts: {} };
+// "Save %" mode: put a share of the extra pay into one account and move the rest to a spending account. Choices are remembered.
+const extraPaySetting = () => ST.settings.find((x) => x.id === "extraPay") || {};
+function openSurplus(surplus, pay, baseline, fromId) {
+  const xs = extraPaySetting(), wagesSrc = ST.incomeSources.find((x) => x.wages && x.accountId);
+  sp = { surplus: surplus, pay: pay, baseline: baseline, mode: xs.saveId ? "save" : smartItems().length || bufferAccount() ? "smart" : wishOpen().length ? "top" : "keep", pct: 100, amounts: {},
+    from: fromId || (wagesSrc ? wagesSrc.accountId : ""), savePct: Number(xs.pct) > 0 ? Number(xs.pct) : 80, saveId: xs.saveId || "", spendId: xs.spendId || "" };
   spEvenly(wishOpen().map((w) => "w:" + w.id));
   spWrap = document.createElement("div");
   spWrap.className = "overlay sheet";
   spWrap.addEventListener("click", spClick);
   spWrap.addEventListener("input", spInput);
+  spWrap.addEventListener("change", (e) => { const k = e.target.dataset.spAcct; if (k) { sp[k] = e.target.value; spPreview(); } });
   document.body.appendChild(spWrap);
   spRender();
 }
@@ -2589,19 +2633,34 @@ function spSplitHtml() {
     '<ul class="list" style="margin-top:6px">' + targets.map(spSplitRow).join("") + '</ul><div class="opt" id="spTotal"></div></div>';
 }
 function spRender() {
-  const modes = [["top", "Top goal"], ["split", "Split"], ["smart", "Smart"], ["keep", "Keep"]].map((m) =>
+  const modes = [["save", "Save %"], ["top", "Top goal"], ["split", "Split"], ["smart", "Smart"], ["keep", "Keep"]].map((m) =>
     '<button data-sp-mode="' + m[0] + '"' + (sp.mode === m[0] ? ' class="on"' : "") + ">" + m[1] + "</button>").join("");
-  const body = sp.mode === "top" ? spTopHtml() : sp.mode === "split" ? spSplitHtml() : sp.mode === "smart" ? '<div class="sec">' + adviceHtml() + '<ul class="list" style="margin-top:6px">' + smListFor(sp.surplus) + "</ul></div>"
+  const body = sp.mode === "save" ? spSaveHtml() : sp.mode === "top" ? spTopHtml() : sp.mode === "split" ? spSplitHtml() : sp.mode === "smart" ? '<div class="sec">' + adviceHtml() + '<ul class="list" style="margin-top:6px">' + smListFor(sp.surplus) + "</ul></div>"
     : '<div class="sec lede">Leave the full ' + money(sp.pay) + " in your everyday account. Nothing changes.</div>";
   const apply = sp.mode === "keep" ? '<button data-sp-keep>Keep in checking</button>' : sp.mode === "smart" ? '<button class="plain" data-sp-keep>Not now</button><button data-sp-smartapply>Smart Apply</button>' :
+    sp.mode === "save" ? '<button class="plain" data-sp-keep>Not now</button><button data-sp-saveapply>Move it</button>' :
     '<button class="plain" data-sp-keep>Not now</button><button data-sp-apply id="spApply">Allocate</button>';
   spWrap.innerHTML = '<div class="card"><h3>Surplus detected!</h3><div class="lede">' + money(sp.pay) + " is " + money(sp.surplus) +
     " above your usual " + money(sp.baseline) + ".</div><div class=\"toggle\">" + modes + "</div>" + body + '<div class="actions">' + apply + "</div></div>";
   spPreview();
 }
+function spAcctOpts(sel, skipId) {
+  return '<option value="">Choose…</option>' + ST.accounts.filter((a) => a.id !== skipId).map((a) => '<option value="' + a.id + '"' + (a.id === sel ? " selected" : "") + ">" + esc(acctLabel(a)) + "</option>").join("");
+}
+function spSaveSplit() { const save = round2(sp.surplus * Math.min(100, Math.max(0, sp.savePct)) / 100); return { save: save, spend: round2(sp.surplus - save) }; }
+function spSaveHtml() {
+  const chips = [50, 70, 80, 90, 100].map((n) => '<button data-sp-spct="' + n + '"' + (sp.savePct === n ? ' class="on"' : "") + ">" + n + "%</button>").join("");
+  return '<div class="sec"><div class="lede">How much of the extra to put away</div><div class="toggle chips">' + chips + '</div>' +
+    '<label class="sec">Put away into<select data-sp-acct="saveId" style="text-align:left">' + spAcctOpts(sp.saveId, sp.from) + "</select></label>" +
+    '<label class="sec">Move the rest to spending<select data-sp-acct="spendId" style="text-align:left">' + spAcctOpts(sp.spendId, sp.from) + "</select></label>" +
+    '<div class="opt" id="spSavePreview"></div></div>';
+}
 // Live numbers only; text inputs keep focus because the sheet is not re-rendered.
 function spPreview() {
-  if (sp.mode === "top") {
+  if (sp.mode === "save") {
+    const s = spSaveSplit(), box = $("spSavePreview"), keep = !sp.spendId;
+    if (box) box.textContent = "Put away " + money(s.save) + (keep ? " · " + money(s.spend) + " stays where your pay landed." : " · spend " + money(s.spend) + ".");
+  } else if (sp.mode === "top") {
     const top = wishOpen()[0], box = $("spPreview"), amt = spTopAmount();
     if (!top || !box) return;
     const fx = effectText(top, amt);
@@ -2636,6 +2695,26 @@ function spInput(e) {
   else if (e.target.dataset.spAmt) sp.amounts[e.target.dataset.spAmt] = Math.max(0, parseFloat(e.target.value) || 0);
   spPreview();
 }
+// Moves the "Save %" split out of the account the pay landed in, logs it as allotments, and remembers the choices for next time.
+function spSaveApply() {
+  const s = spSaveSplit();
+  if (!sp.saveId) { toast("Choose where to put it away."); return; }
+  if (!sp.from) { toast("Set which account your pay goes into (Income, edit your job)."); return; }
+  const batch = writeBatch(db), moves = [[sp.saveId, s.save], [sp.spendId, s.spend]].filter((m) => m[0] && m[1] > 0);
+  let total = 0;
+  moves.forEach((m) => {
+    total += m[1];
+    batch.update(doc(db, "users", uid, "accounts", m[0]), { balance: increment(m[1]) });
+    batch.set(doc(col("allotments")), { date: today(), amount: m[1], fromId: sp.from, toId: m[0], target: "Extra pay", created: serverTimestamp() });
+  });
+  if (!(total > 0)) { toast("Nothing to move."); return; }
+  batch.update(doc(db, "users", uid, "accounts", sp.from), { balance: increment(-round2(total)) });
+  batch.set(doc(db, "users", uid, "settings", "extraPay"), { pct: sp.savePct, saveId: sp.saveId, spendId: sp.spendId, updated: serverTimestamp() }, { merge: true });
+  batch.commit().catch((err) => toast("Save failed: " + err.message));
+  const msg = "Put away " + money(s.save) + (sp.spendId && s.spend > 0 ? " and moved " + money(s.spend) + " to spending." : ".");
+  spClose();
+  toast(msg);
+}
 function spApply() {
   const batch = writeBatch(db);
   let total = 0;
@@ -2658,6 +2737,8 @@ function spClick(e) {
   const d = e.target.dataset;
   if (e.target === spWrap || d.spKeep !== undefined) { spClose(); return; }
   if (d.spMode) { sp.mode = d.spMode; spRender(); }
+  else if (d.spSpct) { sp.savePct = Number(d.spSpct); spRender(); }
+  else if (d.spSaveapply !== undefined) spSaveApply();
   else if (d.spSmartapply !== undefined) { const amt = sp.surplus; spClose(); applySmartAmount(amt); }
   else if (d.spPct) { sp.pct = Number(d.spPct); spRender(); }
   else if (d.spEven) {
@@ -3085,10 +3166,25 @@ function lastMoveLine(id) {
   const m = acctMoves(id)[0];
   return m ? '<div class="sub wrap">Last: ' + fmtDate(m.date) + " " + signedMoney(m.amount) + " · " + esc(m.label || "") + "</div>" : "";
 }
+// Offset accounts: interest saved a year = balance × the linked loan's rate.
+const offsetSaving = (a) => (a && a.isOffset && Number(a.offsetRate) > 0 ? Math.max(0, Number(a.balance) || 0) * Number(a.offsetRate) / 100 : 0);
+function offsetLine(a) {
+  if (!a.isOffset) return "";
+  return '<div class="sub wrap ok">Offset · saves about ' + money(offsetSaving(a)) + " a year" + (Number(a.offsetRate) > 0 ? " at " + Number(a.offsetRate) + "%" : "") + "</div>";
+}
+// "Remind me at": an account that has reached its amount, with what to do next.
+const alertDue = (a) => Number(a.alertAt) > 0 && (Number(a.balance) || 0) >= Number(a.alertAt);
+function alertLine(a) {
+  if (!(Number(a.alertAt) > 0)) return "";
+  return '<div class="sub wrap' + (alertDue(a) ? " bad" : "") + '">' + (alertDue(a) ? "Reached " : "Reminder at ") + money(Number(a.alertAt)) + (a.alertNote ? " · " + esc(a.alertNote) : "") + "</div>";
+}
+function potAlertRow(a) {
+  return '<li><div class="main"><div>' + esc(a.name) + " has " + money(a.balance || 0) + '</div><div class="sub wrap">' + esc(a.alertNote || "It has reached " + money(Number(a.alertAt)) + ".") + "</div></div></li>";
+}
 function acctRow(a) {
   const f = acctFlows(a.id), net = f.inn - f.out, p = acctProjection(a);
   return '<li data-sid="' + esc(a.id) + '"><div class="main"><div>' + esc(a.name) + '</div><div class="sub wrap">' + "In " + money(f.inn) + " · out " + money(f.out) +
-    ' · <span class="' + (net >= 0 ? "ok" : "bad") + '">net ' + money(net) + pfS() + '</span></div>' + acctStatus(p)[0] + lastMoveLine(a.id) + '</div><span class="amt">' + money(a.balance || 0) + '</span>' + infoBtn("acct", a.id) +
+    ' · <span class="' + (net >= 0 ? "ok" : "bad") + '">net ' + money(net) + pfS() + '</span></div>' + acctStatus(p)[0] + offsetLine(a) + alertLine(a) + lastMoveLine(a.id) + '</div><span class="amt">' + money(a.balance || 0) + '</span>' + infoBtn("acct", a.id) +
     '<button class="ghost" data-edit-acct="' + a.id + '">Edit</button><button class="ghost" data-del="accounts:' + a.id + '">✕</button></li>';
 }
 /* ---- Optimize transfers: one-tap payday transfer adjustments from the projections ---- */
@@ -3153,6 +3249,12 @@ function bankHtml(g) {
 function renderAccounts() {
   const total = ST.accounts.reduce((t, a) => t + (Number(a.balance) || 0), 0);
   $("acTotal").textContent = money(total);
+  const offs = ST.accounts.filter((a) => a.isOffset), saveYr = offs.reduce((t, a) => t + offsetSaving(a), 0);
+  $("acOffsetTile").classList.toggle("hidden", !offs.length);
+  $("acOffset").textContent = money(saveYr);
+  const pots = ST.accounts.filter(alertDue);
+  $("potCard").classList.toggle("hidden", !pots.length);
+  $("potList").innerHTML = pots.map(potAlertRow).join("");
   const bgs = savedOrder(bankGroups().map((g) => g.id || "nb:" + g.name), "banks").map((k) => bankGroups().find((g) => (g.id || "nb:" + g.name) === k));
   $("bankGroups").innerHTML = bgs.length ? bgs.map(bankHtml).join("") : '<div class="card"><p class="empty">No banks yet.</p></div>';
   renderActivity();
@@ -3166,11 +3268,15 @@ function renderAccounts() {
   renderOptimizer();
 }
 $("homeAccounts").addEventListener("click", () => showView("accounts"));
+$("acctIsOffset").addEventListener("change", (e) => $("acctRateWrap").classList.toggle("hidden", !e.target.checked));
+$("acctForm").addEventListener("reset", () => $("acctRateWrap").classList.add("hidden"));
 $("homeGoals").addEventListener("click", () => showView("savings"));
 $("acctForm").addEventListener("submit", (e) => {
   e.preventDefault();
   const d = formData(e.target), bank = ST.banks.find((b) => b.id === d.bankId);
   d.bank = bank ? bank.name : ""; d.minBuffer = round2(Number(d.minBuffer) || 0);
+  d.isOffset = !!d.isOffset; d.offsetRate = d.isOffset ? round2(Number(d.offsetRate) || 0) : 0;
+  d.alertAt = round2(Number(d.alertAt) || 0); d.alertNote = String(d.alertNote || "").trim();
   // If the balance was lowered, offer to list what was spent (or leave it blank).
   const old = editing.accounts ? acctById(editing.accounts) : null, drop = old ? round2((Number(old.balance) || 0) - (Number(d.balance) || 0)) : 0;
   save("accounts", editing.accounts, d);
@@ -3244,6 +3350,8 @@ document.addEventListener("click", (e) => {
     const a = acctById(t.dataset.editAcct), f = $("acctForm").elements;
     const match = ST.banks.find((b) => b.name.toLowerCase() === String(a.bank || "").toLowerCase());
     f.minBuffer.value = a.minBuffer || ""; f.name.value = a.name; f.bankId.value = a.bankId || (match ? match.id : ""); f.balance.value = a.balance ?? 0;
+    f.isOffset.checked = !!a.isOffset; f.offsetRate.value = a.offsetRate || ""; f.alertAt.value = a.alertAt || ""; f.alertNote.value = a.alertNote || "";
+    $("acctRateWrap").classList.toggle("hidden", !a.isOffset);
     editing.accounts = a.id; $("acctSubmit").textContent = "Update"; $("acctFormTitle").textContent = "Editing " + a.name;
     openSheet("acctCard");
   }
