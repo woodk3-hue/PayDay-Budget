@@ -435,8 +435,11 @@ input[type=file]{padding:9px 12px}
       <ul class="list" id="upcomingList"></ul>
     </div>
     <div class="card" data-sid="spend">
-      <h2 data-pl="Spending by category (this {noun})">Spending by category (this fortnight)</h2>
-      <ul class="list" id="catList"></ul>
+      <h2>Spending</h2>
+      <select id="hsAcct" style="text-align:left"></select>
+      <div class="sec toggle" id="hsPer"><button data-hs-per="f" class="on">Fortnight</button><button data-hs-per="m">Month</button><button data-hs-per="y">Year</button></div>
+      <div class="grid" style="margin-top:8px"><div class="stat"><small>In</small><b class="ok" id="hsIn">$0.00</b></div><div class="stat"><small>Out</small><b class="bad" id="hsOut">$0.00</b></div></div>
+      <ul class="list" id="catList" style="margin-top:8px"></ul>
     </div>
     <button id="homeReorderBtn" class="ghost" style="margin-top:4px">Reorder panels</button>
   </section>
@@ -1389,15 +1392,49 @@ function renderHome() {
   $("periodTitle").textContent = last ? "Pay of " + fmtDate(last.date) + " · " + PF().noun + " " + fmtDate(p.start) + " – " + fmtDate(p.end) : "This " + PF().noun + " · " + fmtDate(p.start) + " – " + fmtDate(p.end);
   $("periodNote").textContent = last ? "Next pay due " + long(isoFromDay(nextPayday())) + "." : "Pay for this " + PF().noun + " is due " + long(isoFromDay(dayNum(p.end) + PAY_LAG)) + ".";
 
+  renderHomeSpend();
+}
+/* ---- Home "Spending" card: pick an account and fortnight/month/year; shows In, Out and spending by category (tap to see purchases) ---- */
+const hs = { acct: null, per: "f", open: "" };
+try { const v = JSON.parse(localStorage.getItem("hsPick") || "null"); if (v) { hs.acct = v.acct; hs.per = v.per || "f"; } } catch (e) {}
+function hsSave() { try { localStorage.setItem("hsPick", JSON.stringify({ acct: hs.acct, per: hs.per })); } catch (e) {} }
+function hsRange() {
+  const t = today(), d = new Date(t + "T00:00:00");
+  if (hs.per === "m") return [new Date(d.getFullYear(), d.getMonth(), 1).toLocaleDateString("en-CA"), t];
+  if (hs.per === "y") return [d.getFullYear() + "-01-01", t];
+  const p = currentPeriod(); return [p.start, p.end];
+}
+function hsCat(e) { return e.spendCat || e.category || "Other"; }
+function hsAcctOpt(a) { return '<option value="' + esc(a.id) + '"' + (a.id === hs.acct ? " selected" : "") + ">" + esc(a.name) + "</option>"; }
+function hsBuyRow(e) {
+  return '<li style="cursor:pointer;padding-left:16px" data-tx="e:' + esc(e.id) + '"><div class="main"><div>' + esc(e.description || "Spend") + '</div><div class="sub">' + fmtDate(e.date) + '</div></div><span class="amt bad">' + money(e.amount) + "</span></li>";
+}
+function catRow(r, max, buys) {
+  const pct = max ? Math.round((r[1] / max) * 100) : 0, isOpen = hs.open === r[0];
+  return '<li style="cursor:pointer" data-hs-cat="' + esc(r[0]) + '"><div class="main"><div>' + esc(r[0]) + (isOpen ? " ▾" : " ›") + '</div><div class="bar"><span style="width:' + pct + '%"></span></div></div><span class="amt">' + money(r[1]) + "</span></li>" +
+    (isOpen ? buys.filter((e) => hsCat(e) === r[0]).map(hsBuyRow).join("") : "");
+}
+function renderHomeSpend() {
+  if (!$("hsAcct")) return;
+  if (hs.acct !== "all" && !acctById(hs.acct)) { const ev = ST.accounts.find((a) => /everyday/i.test(a.name || "")); hs.acct = ev ? ev.id : ST.accounts.length ? "all" : null; }
+  $("hsAcct").innerHTML = '<option value="all"' + (hs.acct !== "all" && hs.acct ? "" : " selected") + ">All accounts</option>" + ST.accounts.map(hsAcctOpt).join("");
+  document.querySelectorAll("[data-hs-per]").forEach((b) => b.classList.toggle("on", b.dataset.hsPer === hs.per));
+  const [from, to] = hsRange(), mine = (x) => (hs.acct === "all" || x.accountId === hs.acct) && x.date >= from && x.date <= to;
+  const buys = ST.expenses.filter((e) => e.frequency === "once" && mine(e)).sort((a, b) => b.date.localeCompare(a.date));
+  const inn = ST.income.filter(mine).reduce((t, i) => t + (i.amount || 0), 0), out = buys.reduce((t, e) => t + (e.amount || 0), 0);
+  $("hsIn").textContent = money(round2(inn)); $("hsOut").textContent = money(round2(out));
   const byCat = {};
-  spentRows.forEach((e) => { byCat[e.category] = (byCat[e.category] || 0) + e.amount; });
+  buys.forEach((e) => { byCat[hsCat(e)] = (byCat[hsCat(e)] || 0) + e.amount; });
   const rows = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
-  $("catList").innerHTML = rows.length ? rows.map((r) => catRow(r, rows[0][1])).join("") : '<li class="empty">No one-off spending yet.</li>';
+  $("catList").innerHTML = rows.length ? rows.map((r) => catRow(r, rows[0][1], buys)).join("") : '<li class="empty">No spending here yet. Import a bank file to fill this in.</li>';
 }
-function catRow(r, max) {
-  const pct = max ? Math.round((r[1] / max) * 100) : 0;
-  return '<li><div class="main"><div>' + esc(r[0]) + '</div><div class="bar"><span style="width:' + pct + '%"></span></div></div><span class="amt">' + money(r[1]) + '</span></li>';
-}
+document.addEventListener("change", (e) => { if (e.target.id === "hsAcct") { hs.acct = e.target.value; hs.open = ""; hsSave(); renderHomeSpend(); } });
+document.addEventListener("click", (e) => {
+  const pb = e.target.closest("[data-hs-per]");
+  if (pb) { hs.per = pb.dataset.hsPer; hs.open = ""; hsSave(); renderHomeSpend(); return; }
+  const cr = e.target.closest("[data-hs-cat]");
+  if (cr) { hs.open = hs.open === cr.dataset.hsCat ? "" : cr.dataset.hsCat; renderHomeSpend(); }
+});
 
 // Suggestions for the "what is this income?" box: your income sources and anything already logged. Any text is allowed.
 function incomeSourceNames() {
@@ -3147,10 +3184,82 @@ document.addEventListener("click", (e) => {
   const [k, id] = r.dataset.tx.split(":"), ov = r.closest(".overlay"); if (ov) ov.remove();
   if (k === "e") startEdit("expenses", ST.expenses.find((x) => x.id === id)); else startEdit("income", ST.income.find((x) => x.id === id));
 });
-// Tap an account row to edit it (update its balance). Swiping right still works too.
+/* ---- Transactions: every spend, income and transfer on one account, with search, date range, type and category filters ---- */
+let tx = null, txWrap = null; // tx = { acct, period, from, to, q, type, cat }
+function txAllRows(id) {
+  const rows = [];
+  ST.expenses.forEach((e) => { if (e.accountId === id && e.frequency === "once") rows.push({ kind: "e", id: e.id, date: e.date, label: e.description || "Spend", cat: e.spendCat || e.category || "Other", amt: -(e.amount || 0), imported: !!e.imported, type: "spend" }); });
+  ST.income.forEach((i) => { if (i.accountId === id) rows.push({ kind: "i", id: i.id, date: i.date, label: i.source || "Income", cat: "", amt: i.amount || 0, imported: !!i.imported, type: "income" }); });
+  ST.acctActivity.forEach((a) => { if (a.accountId === id) rows.push({ kind: "a", id: a.id, date: a.date, label: a.label || "Transfer", cat: a.note || "", amt: a.amount || 0, imported: false, type: "move" }); });
+  return rows.sort((a, b) => b.date.localeCompare(a.date));
+}
+function txRange() {
+  const t = today(), d = new Date(t + "T00:00:00"), iso = (x) => x.toLocaleDateString("en-CA"), mStart = (m) => iso(new Date(d.getFullYear(), d.getMonth() + m, 1)), mEnd = (m) => iso(new Date(d.getFullYear(), d.getMonth() + m + 1, 0));
+  if (tx.period === "pf") { const p = currentPeriod(); return [p.start, p.end]; }
+  if (tx.period === "lpf") { const p = periodStep(currentPeriod(), -1); return [p.start, p.end]; }
+  if (tx.period === "m") return [mStart(0), mEnd(0)];
+  if (tx.period === "lm") return [mStart(-1), mEnd(-1)];
+  if (tx.period === "3m") return [mStart(-2), t];
+  if (tx.period === "y") return [d.getFullYear() + "-01-01", t];
+  if (tx.period === "custom") return [tx.from || "0000-01-01", tx.to || "9999-12-31"];
+  return ["0000-01-01", "9999-12-31"];
+}
+function txFiltered() {
+  const [from, to] = txRange(), q = tx.q.trim().toLowerCase();
+  return txAllRows(tx.acct).filter((r) => r.date >= from && r.date <= to && (tx.type === "all" || r.type === tx.type) &&
+    (!tx.cat || r.cat === tx.cat) && (!q || (r.label + " " + r.cat).toLowerCase().includes(q)));
+}
+function txRowHtml(r) {
+  const tag = r.imported ? ' · <span class="ok">from bank file</span>' : "", tap = r.kind === "a" ? "" : ' style="cursor:pointer" data-tx="' + r.kind + ":" + esc(r.id) + '"';
+  return "<li" + tap + '><div class="main"><div>' + esc(r.label) + '</div><div class="sub wrap">' + fmtDate(r.date) + (r.cat ? " · " + esc(r.cat) : "") + tag + '</div></div><span class="amt ' + (r.amt >= 0 ? "ok" : "bad") + '">' + signedMoney(r.amt) + "</span></li>";
+}
+function txCatChip(c) {
+  return '<button data-tx-cat="' + esc(c[0]) + '"' + (tx.cat === c[0] ? ' class="on"' : "") + ">" + esc(c[0]) + " " + money(c[1]) + "</button>";
+}
+function txBody() {
+  const rows = txFiltered(), out = round2(rows.filter((r) => r.amt < 0).reduce((s, r) => s - r.amt, 0)), inn = round2(rows.filter((r) => r.amt > 0).reduce((s, r) => s + r.amt, 0));
+  const byCat = {};
+  rows.filter((r) => r.type === "spend").forEach((r) => { byCat[r.cat] = (byCat[r.cat] || 0) + -r.amt; });
+  const cats = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
+  $("txBody").innerHTML = '<div class="grid" style="margin-top:8px"><div class="stat"><small>Out</small><b class="bad">' + money(out) + '</b></div><div class="stat"><small>In</small><b class="ok">' + money(inn) + "</b></div></div>" +
+    (cats.length ? '<div class="lede" style="margin-top:10px">Spending by category (tap to filter)</div><div class="chips" style="margin-top:6px">' + cats.map(txCatChip).join("") + (tx.cat ? '<button data-tx-cat="">Show all</button>' : "") + "</div>" : "") +
+    '<ul class="list" style="margin-top:8px">' + (rows.length ? rows.slice(0, 400).map(txRowHtml).join("") : '<li class="empty">Nothing here. Import a bank file to fill this in.</li>') + "</ul>" +
+    (rows.length > 400 ? '<p class="note">Showing the newest 400. Narrow the dates to see older ones.</p>' : "");
+}
+function openTx(acctId) {
+  const a = acctById(acctId); if (!a) return;
+  tx = { acct: acctId, period: "pf", from: "", to: "", q: "", type: "all", cat: "" };
+  txWrap = document.createElement("div");
+  txWrap.className = "overlay sheet";
+  const periods = [["pf", "This " + PF().noun], ["lpf", "Last " + PF().noun], ["m", "This month"], ["lm", "Last month"], ["3m", "Last 3 months"], ["y", "This year"], ["all", "All"], ["custom", "Pick dates"]];
+  const types = [["all", "All"], ["spend", "Spending"], ["income", "Income"], ["move", "Transfers"]];
+  txWrap.innerHTML = '<div class="card"><h3>' + esc(a.name) + '</h3><div class="sec lede">Balance ' + money(a.balance || 0) + "</div>" +
+    '<label class="sec">Search<input type="search" id="txQ" placeholder="e.g. Woolworths"></label>' +
+    '<label class="sec">When<select id="txPeriod" style="text-align:left">' + periods.map((p) => '<option value="' + p[0] + '">' + esc(p[1]) + "</option>").join("") + "</select></label>" +
+    '<div class="grid hidden" id="txCustom"><label>From<input type="date" id="txFrom"></label><label>To<input type="date" id="txTo"></label></div>' +
+    '<div class="sec toggle">' + types.map((t) => '<button data-tx-type="' + t[0] + '"' + (t[0] === "all" ? ' class="on"' : "") + ">" + t[1] + "</button>").join("") + "</div>" +
+    '<div id="txBody"></div><div class="actions"><button class="plain" data-tx-close>Close</button></div></div>';
+  txWrap.addEventListener("click", (e) => {
+    const d = e.target.dataset;
+    if (e.target === txWrap || d.txClose !== undefined) { txWrap.remove(); txWrap = null; tx = null; return; }
+    if (d.txType) { tx.type = d.txType; txWrap.querySelectorAll("[data-tx-type]").forEach((b) => b.classList.toggle("on", b === e.target)); txBody(); }
+    else if (d.txCat !== undefined) { tx.cat = tx.cat === d.txCat ? "" : d.txCat; txBody(); }
+  });
+  txWrap.addEventListener("input", (e) => {
+    if (e.target.id === "txQ") tx.q = e.target.value;
+    else if (e.target.id === "txFrom") tx.from = e.target.value;
+    else if (e.target.id === "txTo") tx.to = e.target.value;
+    else if (e.target.id === "txPeriod") { tx.period = e.target.value; $("txCustom").classList.toggle("hidden", tx.period !== "custom"); }
+    else return;
+    txBody();
+  });
+  document.body.appendChild(txWrap);
+  txBody();
+}
+// Tap an account row to see its transactions. Edit is the button on the row. Swiping right still works too.
 document.addEventListener("click", (e) => {
   const li = e.target.closest("#bankGroups li"); if (!li || e.target.closest("button, a, input, select")) return;
-  const eb = li.querySelector("[data-edit-acct]"); if (eb) eb.click();
+  openTx(li.dataset.sid);
 });
 const acctMoves = (id) => ST.acctActivity.filter((x) => x.accountId === id).sort((a, b) => b.date.localeCompare(a.date) || String(b.created && b.created.seconds || 0).localeCompare(String(a.created && a.created.seconds || 0)));
 const signedMoney = (n) => (n >= 0 ? "+" : "−") + money(Math.abs(n));
